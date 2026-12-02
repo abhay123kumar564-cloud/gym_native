@@ -27,8 +27,9 @@
 #
 # How the migrations get the right order (db push alone can't do it):
 #   `db push` applies every migration file in the folder, in filename
-#   order — but this project needs 001, 005, 002, 006, 003, 007 (003
-#   needs the sequence created in 005) and 004 last. So the script runs
+#   order — but this project needs 001, 005, 002, 006, 003, 007, 008 (003
+#   needs the sequence created in 005; 008 grants service_role on tables
+#   that only exist after 001-007) and 004 last. So the script runs
 #   db push in stages, temporarily moving the not-yet-wanted files out
 #   of supabase/migrations/ and moving them back after each push. The
 #   files themselves are never renamed, so the migration history table
@@ -49,12 +50,12 @@
 #   in Phase 6, so the repo and the database stay in step.
 #
 # One-step run (this script lives in the repo itself):
-#   git clone --branch postgres-supabase https://github.com/Abhaykumar-dev01/gym_native.git
+#   git clone https://github.com/Abhaykumar-dev01/gym_native.git
 #   cd gym_native
 #   bash deploy-pulsefit.sh
-# If .env is missing, the script asks for the 3 values (anon key,
-# service_role key, database password) and creates it — nothing else
-# to set up first. If .env already exists, it is used as-is.
+# If .env is missing, the script creates it from .env.example and opens it
+# in nano so you fill in the values, then proceeds to the phases. If .env
+# already exists, it is used as-is.
 #
 # Non-interactive mode (for CI, e.g. GitHub Actions):
 #   bash deploy-pulsefit.sh --yes
@@ -75,6 +76,8 @@
 #   - Values the script generates (ENCRYPTION_KEY, SEED_TOKEN,
 #     NIGHTLY_JOB_SECRET, and any blank seed passwords) are written back
 #     into .env, so a re-run reuses them instead of generating new ones.
+#   - --clean clears .deploy-state/ and the CLI link marker and runs a fresh
+#     deploy (for residues from failed attempts). .env is never touched.
 #   - .env is added to .gitignore automatically. Never commit it.
 # ============================================================================
 set -euo pipefail
@@ -84,20 +87,42 @@ set -euo pipefail
 # confirmation prompt and never asks for .env values — everything must
 # already be set (in .env or the environment). See the header.
 NONINTERACTIVE=false
+CLEAN=false
 for arg in "$@"; do
   case "$arg" in
     --yes|-y) NONINTERACTIVE=true ;;
+    --clean) CLEAN=true ;;
     --help|-h)
-      echo "Usage: bash deploy-pulsefit.sh [--yes]"
+      echo "Usage: bash deploy-pulsefit.sh [--yes] [--clean]"
       echo "  --yes   non-interactive mode (CI): no prompts, no questions;"
       echo "          all values must already be set in .env or the environment."
+      echo "  --clean clear local deploy residues (.deploy-state/, the CLI link"
+      echo "          marker) and run a fresh deploy. .env (keys and generated"
+      echo "          secrets) is never touched."
       exit 0 ;;
-    *) echo "ERROR: unknown argument: $arg (only --yes is supported)"; exit 1 ;;
+    *) echo "ERROR: unknown argument: $arg (only --yes and --clean are supported)"; exit 1 ;;
   esac
 done
 
+# --clean: clear local residues from failed attempts, then run a fresh deploy.
+# Only local deploy state is removed. .env (keys + generated secrets) is never
+# touched, and the remote project is never touched (migrations and functions
+# re-apply idempotently by the deploy itself).
+if [ "$CLEAN" = true ]; then
+  echo "Cleaning local residues from failed attempts..."
+  if [ -d .deploy-state ]; then
+    rm -rf .deploy-state
+    echo "  removed .deploy-state/ (step markers — every step will run again)"
+  fi
+  if [ -f supabase/.temp/project-ref ]; then
+    rm -f supabase/.temp/project-ref
+    echo "  removed supabase/.temp/project-ref (CLI link marker — will re-link)"
+  fi
+  echo "  kept .env (keys and generated secrets are preserved)"
+fi
+
 REPO="Abhaykumar-dev01/gym_native"
-BRANCH="postgres-supabase"
+BRANCH="main"
 TMPDIR="$(mktemp -d)"
 HOLD="$TMPDIR/hold"
 mkdir -p "$HOLD"
@@ -161,8 +186,62 @@ ensure_generated() {
 db_push() {
   local label="$1"
   echo "  pushing: $label"
-  npx --yes supabase db push --remote --include-all --skip-vault --password "$SUPABASE_DB_PASSWORD"
-  echo "  OK: $label"
+  local rc=0
+  npx --yes supabase db push --remote --include-all --skip-vault --password "$SUPABASE_DB_PASSWORD" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "  OK: $label"
+  fi
+  return "$rc"
+}
+
+# Push one migration stage. If the push fails because the remote already has
+# the later migrations (a re-run after a successful Phase 2, e.g. after
+# --clean), restore all files and run a full push instead -- it applies
+# only what is still pending (e.g. 008) -- and mark every stage done.
+# 004_cron.sql is held back for that full push (it carries
+# <PROJECT_REF>/<NIGHTLY_JOB_SECRET> placeholders and is only filled in
+# and applied by Phase 5) — unless the remote already has 004 applied
+# (a re-run after Phase 5 ran), in which case the push fails naming 004
+# and 004 is restored and the push retried.
+db_push_stage() {
+  local label="$1"
+  local out rc=0
+  out=$(db_push "$label" 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "$out"
+    return 0
+  fi
+  if echo "$out" | grep -q "Remote migration versions not found in local migrations directory"; then
+    echo "  NOTE: the remote already has the later migrations (re-run after a successful Phase 2)."
+    echo "  Restoring all files and re-checking with a full push."
+    restore_all
+    # 004_cron.sql carries <PROJECT_REF>/<NIGHTLY_JOB_SECRET> placeholders
+    # and belongs to Phase 5, so hold it back for the full push — UNLESS
+    # the remote already has 004 applied (a re-run after Phase 5 ran),
+    # in which case holding it back triggers the same error for 004.
+    # So: try with 004 held back; if the push fails naming 004, restore
+    # 004 (it is already applied, so the push skips it) and retry.
+    hold_back 004_cron.sql
+    local full_out full_rc=0
+    full_out=$(db_push "all migrations (already applied, nothing to do)" 2>&1) || full_rc=$?
+    if [ "$full_rc" -ne 0 ] && echo "$full_out" | grep -q "Remote migration versions not found in local migrations directory" && echo "$full_out" | grep -qw "004"; then
+      echo "  NOTE: the remote already has 004 applied too — restoring it and retrying."
+      restore_all
+      db_push "all migrations (already applied, nothing to do)"
+    elif [ "$full_rc" -eq 0 ]; then
+      echo "$full_out"
+    else
+      echo "$full_out"
+      return "$full_rc"
+    fi
+    restore_all
+    mark_done "migration-stage-a"
+    mark_done "migration-stage-b"
+    mark_done "migration-stage-c"
+    return 0
+  fi
+  echo "$out"
+  return "$rc"
 }
 
 # Move files out of the migrations folder into the hold dir.
@@ -185,35 +264,37 @@ if git rev-parse --show-toplevel >/dev/null 2>&1; then
 fi
 echo "Working in: $(pwd)"
 
-# No .env yet? In interactive mode, create it by asking for the 3 values
-# from the dashboard. In --yes mode, use the environment (CI secrets) instead.
+# No .env yet? In interactive mode, create it from .env.example and open it
+# in nano so the user fills in every value, then proceed to the phases.
+# In --yes mode, use the environment (CI secrets) instead.
 if [ ! -f .env ]; then
   if [ "$NONINTERACTIVE" = true ]; then
     echo "No .env file — using values from the environment (CI secrets)."
   else
-  echo "No .env file found — let's create it. You'll paste 3 values from the Supabase dashboard"
-  echo "(Dashboard -> Project Settings -> API for the keys; the database password is the one"
-  echo "you set when creating the project)."
-  read -r -p "Project ref [smfdemimjawohgasedrh]: " _ref
-  _ref="${_ref:-smfdemimjawohgasedrh}"
-  read -r -p "Supabase anon key (anon public): " _anon
-  read -r -p "Supabase service_role key: " _service
-  read -r -s -p "Database password: " _dbpw; echo ""
-  read -r -p "Vercel URL (optional, Enter to skip): " _frontend
-  if [ -z "$_anon" ] || [ -z "$_service" ] || [ -z "$_dbpw" ]; then
-    echo "ERROR: the anon key, service_role key and database password are all required."
-    echo "Run the script again when you have them."
-    exit 1
-  fi
-  {
-    printf "SUPABASE_PROJECT_REF=%q\n" "$_ref"
-    printf "SUPABASE_URL=%q\n" "https://$_ref.supabase.co"
-    printf "SUPABASE_ANON_KEY=%q\n" "$_anon"
-    printf "SUPABASE_SERVICE_ROLE_KEY=%q\n" "$_service"
-    printf "SUPABASE_DB_PASSWORD=%q\n" "$_dbpw"
-    printf "FRONTEND_URL=%q\n" "$_frontend"
-  } > .env
-  echo "  OK: .env created (it is git-ignored — never commit it)"
+    if [ -f .env.example ]; then
+      cp .env.example .env
+    else
+      printf '%s\n' \
+        "SUPABASE_PROJECT_REF=smfdemimjawohgasedrh" \
+        "SUPABASE_URL=https://smfdemimjawohgasedrh.supabase.co" \
+        "SUPABASE_ANON_KEY=" \
+        "SUPABASE_SERVICE_ROLE_KEY=" \
+        "SUPABASE_DB_PASSWORD=" \
+        "FRONTEND_URL=" > .env
+    fi
+    echo "No .env file — created one from .env.example."
+    echo "Opening it in nano. Fill in SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY"
+    echo "and SUPABASE_DB_PASSWORD (the rest can stay blank), then save with"
+    echo "Ctrl+O, Enter, and exit with Ctrl+X. The deploy starts right after."
+    if command -v nano >/dev/null 2>&1; then
+      nano .env
+    else
+      echo "ERROR: nano is not installed, so I cannot open .env for you."
+      echo "Fill in .env by hand (see .env.example for where each value comes from),"
+      echo "then run the script again."
+      exit 1
+    fi
+    echo "  OK: .env saved (it is git-ignored — never commit it)"
   fi
 fi
 if [ -f .env ]; then
@@ -227,7 +308,7 @@ PROJECT_REF="${SUPABASE_PROJECT_REF:-smfdemimjawohgasedrh}"
 SUPABASE_URL="${SUPABASE_URL:-https://$PROJECT_REF.supabase.co}"
 for v in SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY SUPABASE_DB_PASSWORD; do
   if [ -z "${!v:-}" ]; then
-    echo "ERROR: $v is empty in .env. Fill it in (see .env.example for where it comes from)."
+    echo "ERROR: $v is empty in .env. Fill it in with: nano .env   (then run the script again)."
     exit 1
   fi
 done
@@ -255,13 +336,64 @@ for entry in .env .deploy-state/; do
   grep -qxF "$entry" .gitignore 2>/dev/null || echo "$entry" >> .gitignore
 done
 
+# --- Auto-generate keys -----------------------------------------------------
+# The user only fills in the 3 Supabase keys in .env (anon, service_role,
+# DB password). Every other secret is generated here, up front, and saved
+# back to .env — so the user never has to type one, and a wrong value
+# (e.g. a short ENCRYPTION_KEY typed by hand) cannot survive to the seed.
+# Existing values are KEPT (never overwritten), because NIGHTLY_JOB_SECRET
+# is already embedded in the cron job from an earlier run, and the seed
+# passwords must stay the same across re-runs. The one exception is
+# ENCRYPTION_KEY, which must be exactly 32 bytes for AES-256: a
+# wrong-length value is dropped and regenerated.
+echo ""
+echo "== Auto-generating keys and saving them in .env =="
+# ENCRYPTION_KEY must be exactly 32 bytes for AES-256 (see
+# supabase/functions/_shared/crypto.ts: getEncryptionKey throws unless
+# the UTF-8 encoding is exactly 32). A wrong-length value (e.g. copied
+# from an old setup, or with a stray space) makes the seed fail with
+# HTTP 400, and the error only surfaces once the seed reaches the first
+# encryptText call — after the branch/plan are created — so an earlier
+# failure (like the 42501 grants error) can mask it. If the value in
+# .env is not exactly 32 chars, drop it so ensure_generated makes a
+# fresh 32-char hex key (openssl rand -hex 16).
+# ${#var} is the length operator; it cannot take a :- default, so read the
+# value into a plain variable first (empty when unset) and measure that.
+_enc_key="${ENCRYPTION_KEY:-}"
+if [ "${#_enc_key}" -ne 32 ]; then
+  if [ -n "$_enc_key" ]; then
+    echo "  NOTE: ENCRYPTION_KEY in .env is ${#_enc_key} chars, not 32 — regenerating it."
+  fi
+  ENCRYPTION_KEY=""
+  if [ -f .env ]; then
+    grep -v '^ENCRYPTION_KEY=' .env > "$TMPDIR/.env.tmp" && mv "$TMPDIR/.env.tmp" .env
+  fi
+fi
+ensure_generated ENCRYPTION_KEY "openssl rand -hex 16"
+_enc_key="${ENCRYPTION_KEY:-}"
+if [ "${#_enc_key}" -ne 32 ]; then
+  echo "ERROR: ENCRYPTION_KEY is ${#_enc_key} bytes after generation, must be exactly 32 (AES-256)."
+  echo "Check that 'openssl rand -hex 16' works in this shell, delete the ENCRYPTION_KEY line from .env, and re-run."
+  exit 1
+fi
+ensure_generated SEED_TOKEN "openssl rand -hex 16"
+ensure_generated NIGHTLY_JOB_SECRET "openssl rand -hex 16"
+ensure_generated SEED_OWNER_PASSWORD gen_password
+ensure_generated SEED_KIOSK_PASSWORD gen_password
+ensure_generated SEED_STAFF_PASSWORD gen_password
+ensure_generated SEED_MEMBER_PASSWORD gen_password
+
 # --- Phase 1: project reachable ---------------------------------------------
 echo ""
 echo "== Phase 1: checking the project =="
-code=$(curl -sS -o /dev/null -w "%{http_code}" "$SUPABASE_URL/auth/v1/health")
+code=$(curl -sS -o /dev/null -w "%{http_code}" -H "apikey: $SUPABASE_ANON_KEY" "$SUPABASE_URL/auth/v1/health")
 if [ "$code" != "200" ]; then
   echo "ERROR: the project did not answer at $SUPABASE_URL (HTTP $code)."
-  echo "Check SUPABASE_PROJECT_REF / SUPABASE_URL in .env, and that the project exists."
+  if [ "$code" = "401" ] || [ "$code" = "403" ]; then
+    echo "The anon key was rejected. Check SUPABASE_ANON_KEY in .env — it must be this project's Publishable key (Supabase Dashboard -> Settings -> API)."
+  else
+    echo "Check SUPABASE_PROJECT_REF / SUPABASE_URL in .env, and that the project exists."
+  fi
   exit 1
 fi
 echo "  OK: project is reachable"
@@ -277,7 +409,7 @@ fi
 
 # --- Phase 2: migrations, in the correct order ------------------------------
 echo ""
-echo "== Phase 2: running migrations in order (001, 005, 002, 006, 003, 007) =="
+echo "== Phase 2: running migrations in order (001, 005, 002, 006, 003, 007, 008) =="
 
 # Extensions first, as a real migration file (version 000 sorts before 001).
 if [ ! -f supabase/migrations/000_extensions.sql ]; then
@@ -293,8 +425,8 @@ fi
 
 # Stage A: 000, 001, 005
 if ! step_done "migration-stage-a"; then
-  hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql
-  db_push "000 extensions, 001 schema, 005 login attempts"
+  hold_back 002_rls.sql 003_rpc.sql 004_cron.sql 006_otp_expiry.sql 007_app_sessions.sql 008_service_role_grants.sql
+  db_push_stage "000 extensions, 001 schema, 005 login attempts"
   restore_all
   mark_done "migration-stage-a"
 else
@@ -303,8 +435,8 @@ fi
 
 # Stage B: 002, 006
 if ! step_done "migration-stage-b"; then
-  hold_back 003_rpc.sql 004_cron.sql 007_app_sessions.sql
-  db_push "002 RLS, 006 OTP expiry"
+  hold_back 003_rpc.sql 004_cron.sql 007_app_sessions.sql 008_service_role_grants.sql
+  db_push_stage "002 RLS, 006 OTP expiry"
   restore_all
   mark_done "migration-stage-b"
 else
@@ -314,7 +446,7 @@ fi
 # Stage C: 003, 007
 if ! step_done "migration-stage-c"; then
   hold_back 004_cron.sql
-  db_push "003 RPCs, 007 app sessions"
+  db_push_stage "003 RPCs, 007 app sessions"
   restore_all
   mark_done "migration-stage-c"
 else
@@ -325,7 +457,7 @@ fi
 # automatically after DDL, so if this step fails it is only a warning.)
 if ! step_done "pgrst-reload"; then
   echo "  reloading the PostgREST schema cache..."
-  npx --yes supabase db execute --remote --sql "NOTIFY pgrst, 'reload schema';" \
+  npx --yes supabase db query --remote "NOTIFY pgrst, 'reload schema';" \
     || echo "  NOTE: the reload command did not run — the platform reloads the cache after DDL anyway."
   mark_done "pgrst-reload"
 fi
@@ -344,22 +476,22 @@ if [ ! -d "supabase/functions" ] || [ -z "$(ls -A supabase/functions 2>/dev/null
   echo "  OK: pulled $(ls -d supabase/functions/*/ | wc -l) function folders from GitHub"
 fi
 if ! step_done "functions-deploy"; then
-  npx --yes supabase functions deploy
+  # --import-map: the CLI (v3, no Docker) bundles server-side and does not
+  # auto-apply supabase/functions/deno.json, so the bare imports (bcryptjs,
+  # @supabase/supabase-js) fail to bundle without it. --use-api forces the
+  # server-side bundle explicitly (Docker is not running on this machine).
+  npx --yes supabase functions deploy --import-map supabase/functions/deno.json --use-api
   mark_done "functions-deploy"
 else
   echo "  skip: functions deploy (already done — delete .deploy-state/functions-deploy.done to force it)"
 fi
 
 # --- Phase 4: secrets --------------------------------------------------------
+# All 7 long-lived secrets were generated (when missing) and saved to .env
+# up front, before Phase 1 — see "Auto-generating keys". Phase 4 only
+# pushes those values to the project as Edge Function secrets.
 echo ""
 echo "== Phase 4: setting Edge Function secrets =="
-ensure_generated ENCRYPTION_KEY "openssl rand -hex 16"
-ensure_generated SEED_TOKEN "openssl rand -hex 16"
-ensure_generated NIGHTLY_JOB_SECRET "openssl rand -hex 16"
-ensure_generated SEED_OWNER_PASSWORD gen_password
-ensure_generated SEED_KIOSK_PASSWORD gen_password
-ensure_generated SEED_STAFF_PASSWORD gen_password
-ensure_generated SEED_MEMBER_PASSWORD gen_password
 
 npx --yes supabase secrets set \
   "SUPABASE_URL=$SUPABASE_URL" \
@@ -417,9 +549,13 @@ if [ -f frontend/supabase-config.example.js ]; then
     # The anon key is public by design (RLS is the real protection), and
     # Vercel deploys from GitHub, so this file must be in the repo.
     # The service_role key is NEVER in this file.
+    # Do NOT add [skip ci] to this commit message: Vercel honours it and
+    # would skip deploying the very commit that carries the frontend
+    # config, leaving the site showing "Supabase is not configured yet".
+    # (The GitHub Actions workflow is manual-only, so nothing needs skipping.)
     git add -f frontend/supabase-config.js
     git add supabase/migrations/000_extensions.sql
-    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy) [skip ci]" 2>/dev/null || echo "  (nothing new to commit)"
+    git commit -m "Add Supabase frontend config + extensions migration (auto-deploy)" 2>/dev/null || echo "  (nothing new to commit)"
     git push
     echo "  OK: pushed — Vercel will redeploy the frontend"
   else
